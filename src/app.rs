@@ -1038,6 +1038,18 @@ impl App {
 
     // ------------------------------------------------------------ 백그라운드 작업
 
+    /// OCR이 필요한 페이지인지: OCR 층이 없고, 글자가 전혀 없거나 페이지 절반 이상이 그림(스캔)인 경우
+    fn needs_ocr(&mut self, page: usize) -> bool {
+        let spans = self.spans_for(page);
+        if spans.iter().any(|s| s.invisible() && !s.text.trim().is_empty()) {
+            return false;
+        }
+        if !spans.iter().any(|s| !s.text.trim().is_empty()) {
+            return true;
+        }
+        self.doc.as_ref().is_some_and(|d| textlayer::image_coverage(d, page) >= 0.5)
+    }
+
     fn start_ocr(&mut self, ctx: &egui::Context, scope: OcrScope, skip_text: bool) {
         let Some(doc) = &self.doc else { return };
         if let Err(e) = ocr::engine_info() {
@@ -1052,10 +1064,10 @@ impl App {
         };
         if skip_text {
             let gen_pages = pages.clone();
-            pages = gen_pages.into_iter().filter(|&p| !self.spans_for(p).iter().any(|s| !s.text.trim().is_empty())).collect();
+            pages = gen_pages.into_iter().filter(|&p| self.needs_ocr(p)).collect();
         }
         if pages.is_empty() {
-            self.info(NoticeKind::Info, "OCR할 페이지가 없습니다. 모든 페이지에 이미 텍스트(또는 OCR 레이어)가 있습니다.");
+            self.info(NoticeKind::Info, "OCR할 페이지가 없습니다. 모든 페이지에 이미 OCR 글자가 있거나, 그림이 아닌 일반 글자 페이지입니다. 다시 인식하려면 페이지 ▾ > OCR 범위 지정…에서 건너뛰기를 끄세요.");
             return;
         }
         let bytes = self.bytes.clone();
@@ -1945,8 +1957,8 @@ impl App {
                     }
                 } else if bg.clicked() && self.edit.is_some() {
                     actions.push(Action::ApplyEdit);
-                } else if bg.clicked() && !spans.iter().any(|s| !s.text.trim().is_empty()) {
-                    actions.push(Action::Hint("이 페이지에는 글자 정보가 없습니다(스캔·그림 페이지). 위쪽 OCR로 글자를 먼저 인식하면 고칠 수 있습니다.".into()));
+                } else if bg.clicked() && self.needs_ocr(page) {
+                    actions.push(Action::Hint("이 부분은 그림(스캔) 속 글자입니다. 위쪽 OCR을 먼저 누르면 고칠 수 있습니다.".into()));
                 }
             }
             Tool::AddText => {
@@ -2321,7 +2333,7 @@ impl App {
                     });
                     ui.radio_value(scope, OcrScope::All, format!("전체 ({n}페이지)"));
                     ui.add_space(8.0);
-                    ui.checkbox(skip_text, "이미 텍스트(또는 OCR 레이어)가 있는 페이지는 건너뛰기");
+                    ui.checkbox(skip_text, "이미 OCR 글자가 있거나 일반 글자 페이지는 건너뛰기");
                     ui.add_space(24.0);
                     let (sc, st) = (*scope, *skip_text);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

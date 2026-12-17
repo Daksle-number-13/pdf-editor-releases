@@ -222,6 +222,7 @@ fn external_pdfs() {
     for path in list.split(',') {
         println!("==== {path}");
         let pd = PdfDoc::load(std::path::Path::new(path)).unwrap();
+        println!("  image coverage = {:.2}", image_coverage(&pd, 0));
         let spans = extract_spans(&pd, 0).unwrap();
         for s in &spans {
             println!("  [{}] tr={} size={:.1} font={} subset={} emb={} color={:?} x={:.1} y={:.1} adv={:.1}",
@@ -375,4 +376,25 @@ fn scan_edit_file() {
     let pix = hayro::render(&pdf.pages()[0], &hayro::RenderCache::new(), &hayro::hayro_interpret::InterpreterSettings::default(), &hayro::RenderSettings::default(),
         &hayro::PixmapSettings { x_scale: 3.0, y_scale: 3.0, bg_color: hayro::vello_cpu::color::palette::css::WHITE });
     std::fs::write(out, pix.into_png().unwrap()).unwrap();
+}
+
+/// 그림이 페이지를 덮는 비율 (스캔 페이지 판단)
+#[test]
+fn image_coverage_detects_scanned_page() {
+    use lopdf::{Dictionary, Object, Stream, dictionary};
+    let mut pd = PdfDoc::new_blank();
+    let page_id = pd.page_ids()[0];
+    let [x0, y0, x1, y1] = pd.page_box(0);
+    let img = Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 1, "Height" => 1, "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8 }, vec![255]);
+    let img_id = pd.doc.add_object(img);
+    let mut xo = Dictionary::new();
+    xo.set("Im1", Object::Reference(img_id));
+    pd.doc.get_dictionary_mut(page_id).unwrap().set("Resources", dictionary! { "XObject" => xo });
+    let c = format!("q {} 0 0 {} {} {} cm /Im1 Do Q", x1 - x0, y1 - y0, x0, y0);
+    let cid = pd.doc.add_object(Stream::new(Dictionary::new(), c.into_bytes()));
+    pd.doc.get_dictionary_mut(page_id).unwrap().set("Contents", Object::Reference(cid));
+    let pd = reload(&pd);
+    let cov = image_coverage(&pd, 0);
+    assert!(cov > 0.99, "{cov}");
+    assert!(image_coverage(&reload(&PdfDoc::new_blank()), 0) < 0.01);
 }

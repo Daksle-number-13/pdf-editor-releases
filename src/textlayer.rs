@@ -321,6 +321,19 @@ fn scope_fonts<'a>(doc: &'a Document, res: Option<&'a lopdf::Dictionary>, parent
 /// 페이지의 텍스트 묶음 추출 (같은 줄·같은 서식의 연속 글자는 하나로 합침)
 /// 양식 개체(Form XObject) 안의 글자도 포함
 pub fn extract_spans(pd: &PdfDoc, page_idx: usize) -> Result<Vec<TextSpan>> {
+    Ok(extract_page(pd, page_idx)?.0)
+}
+
+/// 페이지 그림(이미지)이 덮는 비율 0~1 (스캔 페이지 판단용)
+pub fn image_coverage(pd: &PdfDoc, page_idx: usize) -> f32 {
+    let Ok((_, area)) = extract_page(pd, page_idx) else { return 0.0 };
+    let [x0, y0, x1, y1] = pd.page_box(page_idx);
+    let page = ((x1 - x0) * (y1 - y0)).abs().max(1.0);
+    (area / page).min(1.0)
+}
+
+/// 글자 묶음 + 그림이 차지하는 면적(pt²)
+fn extract_page(pd: &PdfDoc, page_idx: usize) -> Result<(Vec<TextSpan>, f32)> {
     let doc = &pd.doc;
     let page_id = *pd.page_ids().get(page_idx).ok_or_else(|| anyhow!("페이지 번호 오류"))?;
     let ops = page_content(doc, page_id)?;
@@ -328,8 +341,9 @@ pub fn extract_spans(pd: &PdfDoc, page_idx: usize) -> Result<Vec<TextSpan>> {
     let fonts = scope_fonts(doc, res, &HashMap::new());
     let mut raw: Vec<TextSpan> = Vec::new();
     let mut visiting = Vec::new();
-    interpret(doc, &ops, GState::default(), res, &fonts, None, &mut visiting, &mut raw);
-    Ok(merge_spans(raw))
+    let mut img = 0.0f32;
+    interpret(doc, &ops, GState::default(), res, &fonts, None, &mut visiting, &mut raw, &mut img);
+    Ok((merge_spans(raw), img))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -342,6 +356,7 @@ fn interpret<'a>(
     source: Option<ObjectId>,
     visiting: &mut Vec<ObjectId>,
     raw: &mut Vec<TextSpan>,
+    img: &mut f32,
 ) {
     let mut stack: Vec<GState> = Vec::new();
     let mut gs = start.clone();
@@ -369,7 +384,14 @@ fn interpret<'a>(
                     continue;
                 }
                 let Ok(Object::Stream(st)) = doc.get_object(id) else { continue };
-                if st.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() != Some(b"Form".as_slice()) {
+                let subtype = st.dict.get(b"Subtype").and_then(|o| o.as_name()).ok();
+                if subtype == Some(b"Image".as_slice()) {
+                    // 그림은 단위 정사각형을 CTM으로 그림 → 면적 = |행렬식|
+                    let m = gs.ctm;
+                    *img += (m[0] * m[3] - m[1] * m[2]).abs();
+                    continue;
+                }
+                if subtype != Some(b"Form".as_slice()) {
                     continue;
                 }
                 let Ok(content) = st.get_plain_content() else { continue };
@@ -389,7 +411,7 @@ fn interpret<'a>(
                 let mut fgs = gs.clone();
                 fgs.ctm = mul(&matrix, &gs.ctm);
                 visiting.push(id);
-                interpret(doc, &fops.operations, fgs, fres, &fmetrics, Some(id), visiting, raw);
+                interpret(doc, &fops.operations, fgs, fres, &fmetrics, Some(id), visiting, raw, img);
                 visiting.pop();
             }
             "cm" if a.len() == 6 => {
