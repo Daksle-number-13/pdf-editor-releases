@@ -177,8 +177,8 @@ fn replace_whole_document_font() {
     let pd = reload(&pd);
     let before: Vec<TextSpan> = (0..2).flat_map(|p| extract_spans(&pd, p).unwrap()).collect();
     let mut pd2 = pd.clone();
-    let (done, skipped) = replace_all_fonts(&mut pd2, &face, |_, _| {}).unwrap();
-    assert_eq!((done, skipped), (3, 0));
+    let st = replace_all_fonts(&mut pd2, &face, None, |_, _| {}).unwrap();
+    assert_eq!((st.done, st.skipped), (3, 0));
     let pd2 = reload(&pd2);
     let after: Vec<TextSpan> = (0..2).flat_map(|p| extract_spans(&pd2, p).unwrap()).filter(|s| !s.text.trim().is_empty()).collect();
     assert_eq!(after.len(), 3);
@@ -397,4 +397,59 @@ fn image_coverage_detects_scanned_page() {
     let cov = image_coverage(&pd, 0);
     assert!(cov > 0.99, "{cov}");
     assert!(image_coverage(&reload(&PdfDoc::new_blank()), 0) < 0.01);
+}
+
+/// 여러 페이지가 같이 쓰는 양식 개체(머리글 등) 글자: 일괄 변경 시 모든 페이지에서 바뀌고 사라지지 않음
+#[test]
+fn shared_form_text_replaced_on_every_page() {
+    use lopdf::{Dictionary, Object, Stream, dictionary};
+    let Some(face) = test_face() else { return };
+    let mut pd = PdfDoc::new_blank();
+    pd.insert_blank(1, (595.0, 842.0)).unwrap();
+    let font_id = pd.doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let form = Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => Object::Reference(font_id) } } },
+        b"BT /F1 12 Tf 100 780 Td (HEADER Text) Tj ET".to_vec(),
+    );
+    let form_id = pd.doc.add_object(form);
+    for k in 0..2 {
+        let page_id = pd.page_ids()[k];
+        let mut xo = Dictionary::new();
+        xo.set("Hd", Object::Reference(form_id));
+        pd.doc.get_dictionary_mut(page_id).unwrap().set("Resources", dictionary! { "XObject" => xo });
+        let c = pd.doc.add_object(Stream::new(Dictionary::new(), b"q /Hd Do Q".to_vec()));
+        pd.doc.get_dictionary_mut(page_id).unwrap().set("Contents", Object::Reference(c));
+    }
+    let pd = reload(&pd);
+    let mut pd2 = pd.clone();
+    let st = replace_all_fonts(&mut pd2, &face, None, |_, _| {}).unwrap();
+    assert_eq!(st.done, 2, "{st:?}");
+    let pd2 = reload(&pd2);
+    for k in 0..2 {
+        let sp = extract_spans(&pd2, k).unwrap();
+        let t: Vec<_> = sp.iter().filter(|s| !s.text.trim().is_empty()).map(|s| (s.text.clone(), s.font_name.clone())).collect();
+        assert!(t.iter().any(|(x, f)| x == "HEADER Text" && f.contains("Nanum")), "{k}페이지: {t:?}");
+        assert!(!t.iter().any(|(_, f)| f == "Helvetica"), "{k}페이지 원래 글자 남음: {t:?}");
+    }
+}
+
+/// 고른 글꼴에 없는 글자(한글)만 보조 글꼴로 채우고 나머지는 고른 글꼴로 변경
+#[test]
+fn replace_with_fallback_for_missing_chars() {
+    let Some(face) = test_face() else { return };
+    let Some(latin) = FaceRef::from_file(std::path::Path::new("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"), 0) else { return };
+    let mut pd = PdfDoc::new_blank();
+    pd.add_text(0, &spec("품질 Report 2026", 12.0), 72.0, 700.0, Anchor::TopLeft, Some(&face)).unwrap();
+    let pd = reload(&pd);
+    let mut pd2 = pd.clone();
+    let st = replace_all_fonts(&mut pd2, &latin, None, |_, _| {}).unwrap();
+    assert_eq!((st.done, st.skipped), (0, 1), "보조 글꼴 없으면 원본 유지");
+    let mut pd3 = pd.clone();
+    let st = replace_all_fonts(&mut pd3, &latin, Some(&face), |_, _| {}).unwrap();
+    assert_eq!((st.done, st.mixed, st.skipped), (1, 1, 0), "{st:?}");
+    let after = extract_spans(&reload(&pd3), 0).unwrap();
+    let fonts: Vec<_> = after.iter().filter(|s| !s.text.trim().is_empty()).map(|s| (s.text.clone(), s.font_name.clone())).collect();
+    assert!(fonts.iter().any(|(t, f)| t.contains("Report") && f.contains("Liberation")), "{fonts:?}");
+    assert!(fonts.iter().any(|(t, f)| t.contains("품질") && f.contains("Nanum")), "{fonts:?}");
 }

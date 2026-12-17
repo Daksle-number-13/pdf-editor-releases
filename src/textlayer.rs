@@ -788,7 +788,31 @@ pub fn apply_edits(pd: &mut PdfDoc, page_idx: usize, edits: Vec<SpanEdit>) -> Re
             }
         }
     }
+    // 여러 페이지가 같이 쓰는 양식 개체(머리글·바닥글 등)는 이 페이지용 사본을 만들어 고침
+    //  (원본을 고치면 다른 페이지의 같은 글자까지 지워지므로)
+    let mut res = pd.resolved_dict(pd.doc.get_dictionary(page_id)?.get(b"Resources").ok());
+    let mut xobjs = pd.resolved_dict(res.get(b"XObject").ok());
+    let mut targets: HashMap<ObjectId, ObjectId> = HashMap::new();
+    for fid in form_replace.keys() {
+        let name = xobjs.iter().find(|(_, v)| matches!(v, Object::Reference(r) if r == fid)).map(|(k, _)| k.clone());
+        match name {
+            Some(name) => {
+                let copy = pd.doc.get_object(*fid).map_err(|e| anyhow!("양식 개체를 찾을 수 없습니다: {e}"))?.clone();
+                let nid = pd.doc.add_object(copy);
+                xobjs.set(name, Object::Reference(nid));
+                targets.insert(*fid, nid);
+            }
+            // 양식 개체 안의 양식 개체: 그 자리에서 고침
+            None => {
+                targets.insert(*fid, *fid);
+            }
+        }
+    }
+    if !targets.is_empty() {
+        res.set("XObject", xobjs);
+    }
     for (fid, rep) in &form_replace {
+        let fid = &targets[fid];
         let st = pd.doc.get_object(*fid).and_then(|o| o.as_stream()).map_err(|e| anyhow!("양식 개체를 찾을 수 없습니다: {e}"))?;
         let content = st.get_plain_content().map_err(|e| anyhow!("양식 개체 해석 실패: {e}"))?;
         let fops = Content::decode(&content).map_err(|e| anyhow!("양식 개체 해석 실패: {e}"))?.operations;
@@ -813,7 +837,6 @@ pub fn apply_edits(pd: &mut PdfDoc, page_idx: usize, edits: Vec<SpanEdit>) -> Re
     out.push(Operation::new("Q", vec![]));
 
     // 2) 임베딩 글꼴 준비 (서체별로 한 번만, 쓰인 글자만 서브셋)
-    let mut res = pd.resolved_dict(pd.doc.get_dictionary(page_id)?.get(b"Resources").ok());
     let mut fonts = pd.resolved_dict(res.get(b"Font").ok());
     let mut faces: Vec<(FaceRef, String)> = Vec::new();
     for e in &edits {
@@ -945,30 +968,78 @@ pub fn apply_edits(pd: &mut PdfDoc, page_idx: usize, edits: Vec<SpanEdit>) -> Re
     Ok(())
 }
 
+/// 일괄 변경 결과
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ReplaceStats {
+    /// 바꾼 텍스트 묶음 수
+    pub done: usize,
+    /// 그중 고른 글꼴에 없는 글자를 보조 글꼴로 채운 수
+    pub mixed: usize,
+    /// 두 글꼴 모두에 없는 글자가 있어 원본을 유지한 수
+    pub skipped: usize,
+    /// 글자 정보(유니코드)를 알 수 없어 바꿀 수 없는 수
+    pub unknown: usize,
+}
+
 /// 문서 전체의 보이는 텍스트를 지정 글꼴로 일괄 변경 (OCR 투명 레이어는 그대로 유지)
-/// 반환: (변경한 텍스트 묶음 수, 글꼴에 없는 글자 때문에 건너뛴 수)
-pub fn replace_all_fonts(pd: &mut PdfDoc, face: &FaceRef, mut progress: impl FnMut(usize, usize)) -> Result<(usize, usize)> {
+/// 고른 글꼴에 없는 글자는 fallback 글꼴로 채움
+pub fn replace_all_fonts(pd: &mut PdfDoc, face: &FaceRef, fallback: Option<&FaceRef>, mut progress: impl FnMut(usize, usize)) -> Result<ReplaceStats> {
     let src = FontSource::load(face)?;
+    let fb = fallback.filter(|f| *f != face).and_then(|f| FontSource::load(f).ok().map(|s| (f.clone(), s)));
     let n = pd.page_count();
-    let (mut done, mut skipped) = (0, 0);
+    let mut st = ReplaceStats::default();
     for p in 0..n {
         progress(p, n);
         let spans = extract_spans(pd, p)?;
         let mut edits = Vec::new();
         for s in spans {
-            if s.invisible() || s.text.trim().is_empty() {
+            if s.invisible() {
                 continue;
             }
-            if !src.missing_chars(&s.text).is_empty() {
-                skipped += 1;
+            if s.text.trim().is_empty() {
+                // 글자는 그려지는데 유니코드를 알 수 없는 경우
+                if s.codes.iter().any(|(_, u)| u.is_empty() || u.contains('\u{FFFD}')) {
+                    st.unknown += 1;
+                }
                 continue;
             }
-            edits.push(SpanEdit { plan: single_font_plan(face, &s.text), size: s.size(), color: s.color, fit_width: true, cover: None, tr: None, span: s });
+            let plan = if src.missing_chars(&s.text).is_empty() {
+                single_font_plan(face, &s.text)
+            } else {
+                // 글자 단위로 고른 글꼴 / 보조 글꼴 나눔
+                let Some((fb_face, fb_src)) = &fb else {
+                    st.skipped += 1;
+                    continue;
+                };
+                let mut runs: Vec<Run> = Vec::new();
+                let mut ok = true;
+                for c in s.text.chars() {
+                    let f = if c.is_whitespace() || src.has_char(c) {
+                        face
+                    } else if fb_src.has_char(c) {
+                        fb_face
+                    } else {
+                        ok = false;
+                        break;
+                    };
+                    match runs.last_mut() {
+                        Some(r) if matches!(&r.font, RunFont::Embed(g) if g == f) => r.text.push(c),
+                        _ => runs.push(Run { font: RunFont::Embed(f.clone()), text: c.to_string() }),
+                    }
+                }
+                if !ok {
+                    st.skipped += 1;
+                    continue;
+                }
+                st.mixed += 1;
+                runs
+            };
+            edits.push(SpanEdit { plan, size: s.size(), color: s.color, fit_width: true, cover: None, tr: None, span: s });
         }
-        done += edits.len();
+        st.done += edits.len();
         apply_edits(pd, p, edits)?;
     }
-    Ok((done, skipped))
+    Ok(st)
 }
 
 /// 페이지에 OCR 결과(단어 단위)를 투명 텍스트로 추가

@@ -115,7 +115,7 @@ enum BgMsg {
     Progress(usize, usize, String),
     OcrPage(OcrPage),
     OcrDone,
-    FontDone(Box<PdfDoc>, usize, usize),
+    FontDone(Box<PdfDoc>, textlayer::ReplaceStats),
     Error(String),
 }
 
@@ -1110,16 +1110,17 @@ impl App {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         let name = face.display.clone();
+        let fallback = self.fonts.as_ref().and_then(|f| f.default_substitute().cloned());
         std::thread::spawn(move || {
             let mut d = doc;
             let tx2 = tx.clone();
             let ctx2 = ctx.clone();
-            let r = textlayer::replace_all_fonts(&mut d, &face, |p, n| {
+            let r = textlayer::replace_all_fonts(&mut d, &face, fallback.as_ref(), |p, n| {
                 let _ = tx2.send(BgMsg::Progress(p, n, format!("{}페이지 처리 중", p + 1)));
                 ctx2.request_repaint();
             });
             let _ = match r {
-                Ok((done, skipped)) => tx.send(BgMsg::FontDone(Box::new(d), done, skipped)),
+                Ok(st) => tx.send(BgMsg::FontDone(Box::new(d), st)),
                 Err(e) => tx.send(BgMsg::Error(format!("{e:#}"))),
             };
             ctx.request_repaint();
@@ -1187,14 +1188,29 @@ impl App {
                     format!("OCR 완료{cancelled}: {pages}페이지, 단어 {words_total}개를 검색 가능한 투명 텍스트로 추가했습니다. 'OCR 레이어 보기'로 확인하세요."),
                 );
             }
-            BgMsg::FontDone(d, done, skipped) => {
+            BgMsg::FontDone(d, st) => {
                 self.checkpoint();
                 self.doc = Some(*d);
                 self.thumbs.clear();
                 self.pages_tex.clear();
                 self.edited();
-                let extra = if skipped > 0 { format!(", 글꼴에 없는 글자가 있어 {skipped}개는 원본 유지") } else { String::new() };
-                self.info(NoticeKind::Success, format!("글꼴 일괄 변경 완료: 텍스트 {done}개 변경{extra}. OCR 투명 텍스트는 그대로 유지했습니다."));
+                let n = self.page_sizes.len();
+                let scan_pages = (0..n).filter(|&p| self.doc.as_ref().is_some_and(|d| textlayer::image_coverage(d, p) >= 0.5)).count();
+                let mut parts = vec![format!("텍스트 {}개 변경", st.done)];
+                if st.mixed > 0 {
+                    parts.push(format!("그중 {}개는 고른 글꼴에 없는 글자만 맑은 고딕 등 보조 글꼴로 채움", st.mixed));
+                }
+                if st.skipped > 0 {
+                    parts.push(format!("{}개는 어떤 글꼴에도 없는 글자가 있어 원본 유지", st.skipped));
+                }
+                if st.unknown > 0 {
+                    parts.push(format!("{}개는 글자 정보(코드표)가 없는 글꼴이라 바꿀 수 없음", st.unknown));
+                }
+                if scan_pages > 0 {
+                    parts.push(format!("스캔(그림) 페이지 {scan_pages}쪽의 그림 속 글자는 바뀌지 않음"));
+                }
+                let kind = if st.skipped + st.unknown + scan_pages > 0 { NoticeKind::Info } else { NoticeKind::Success };
+                self.info(kind, format!("글꼴 일괄 변경 완료: {}. OCR 투명 텍스트는 그대로 유지했습니다.", parts.join(", ")));
             }
             BgMsg::Error(e) => self.info(NoticeKind::Error, e),
             _ => {}
