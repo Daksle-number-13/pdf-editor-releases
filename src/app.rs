@@ -2289,7 +2289,7 @@ impl App {
                     ui.add_space(12.0);
                     ui.label(egui::RichText::new("저장하지 않으면 편집한 내용이 사라집니다.").color(p.muted));
                     ui.add_space(24.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                         if kit::button(ui, &p, BtnKind::Subtle, None, "취소", true).clicked() {
                             actions.push(Action::CloseDialog);
                         }
@@ -2314,7 +2314,7 @@ impl App {
                         }
                     }
                     ui.add_space(16.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                         if kit::button(ui, &p, BtnKind::Subtle, None, "취소", true).clicked() {
                             actions.push(Action::CloseDialog);
                         }
@@ -2352,7 +2352,7 @@ impl App {
                     ui.checkbox(skip_text, "이미 OCR 글자가 있거나 일반 글자 페이지는 건너뛰기");
                     ui.add_space(24.0);
                     let (sc, st) = (*scope, *skip_text);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                         if kit::button(ui, &p, BtnKind::Subtle, None, "취소", true).clicked() {
                             actions.push(Action::CloseDialog);
                         }
@@ -2376,7 +2376,7 @@ impl App {
                     kit::text_input(ui, &p, source, update::DEFAULT_SOURCE, 440.0, false);
                     ui.add_space(24.0);
                     let (src, au) = (source.clone(), *auto);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                         if kit::button(ui, &p, BtnKind::Standard, None, "닫기", true).clicked() {
                             actions.push(Action::SaveUpdateSettings { source: src, auto: au });
                         }
@@ -2431,7 +2431,7 @@ impl App {
                     }
                     ui.add_space(24.0);
                     let chosen = fonts.as_ref().and_then(|f| pick.and_then(|k| f.faces.get(k).cloned()));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                         if kit::button(ui, &p, BtnKind::Subtle, None, "취소", true).clicked() {
                             actions.push(Action::CloseDialog);
                         }
@@ -2546,7 +2546,7 @@ impl App {
                 ui.set_width(340.0);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("새 버전이 있습니다").font(theme::semibold(theme::T_BODY)).color(p.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                         if view.progress.is_none() && kit::button(ui, &p, BtnKind::Subtle, Some(icon::CLOSE), "", true).on_hover_text("닫기").clicked() {
                             actions.push(Action::DismissUpdate);
                         }
@@ -2585,7 +2585,7 @@ impl App {
             });
             if job.title.starts_with("OCR") {
                 ui.add_space(16.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
                     if kit::button(ui, &p, BtnKind::Subtle, None, "중지", !job.cancel.load(Ordering::Relaxed)).clicked() {
                         actions.push(Action::CancelJob);
                     }
