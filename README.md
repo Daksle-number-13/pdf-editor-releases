@@ -109,15 +109,15 @@ Rust로 만든 Windows용 PDF 편집기입니다. 원본 글꼴을 그대로 쓰
 | `src/update.rs` | 새 버전 확인(latest.json), WinHTTP 내려받기, SHA-256 검증, 조용히 설치 |
 | `src/settings.rs` | 설정 저장 (자동 업데이트, 화면 테마) |
 | `installer/setup.nsi` | 설치 프로그램 (NSIS 3) |
-| `.github/workflows/release.yml` | 태그를 올리면 Windows에서 빌드·테스트한 뒤 설치 파일과 latest.json을 릴리스에 올림 |
+| `.github/workflows/release.yml` | main에 새 버전을 올리면 Windows에서 빌드·테스트한 뒤 설치 파일과 latest.json을 릴리스에 올림 |
 | `src/app.rs`, `theme.rs`, `ui_kit.rs` | 화면 구성, DAKSLE 디자인 사양 v1.0 적용 (eframe/egui) |
 | `src/tests.rs` | 자동 테스트 (`cargo test`) |
 
 ## 7. 새 버전 내는 방법 (관리자용)
 
 1. `Cargo.toml`의 `version`을 올리고, `release-notes.md`에 바뀐 점을 적습니다. 이 내용이 업데이트 알림에 표시됩니다.
-2. 커밋한 뒤 같은 버전으로 태그를 올립니다. 예: `git tag v0.3.0 && git push origin main v0.3.0`
-3. GitHub Actions(`release`)가 Windows에서 테스트·빌드를 하고, 설치 파일·`pdf-editor.exe`·`latest.json`을 릴리스에 올립니다.
+2. 커밋해서 `main`에 올립니다(push).
+3. GitHub Actions(`release`)가 Windows에서 테스트와 빌드를 합니다. 아직 없는 버전이면 `v버전` 태그로 릴리스를 만들고 설치 파일, `pdf-editor.exe`, `latest.json`을 올립니다. 이미 릴리스가 있는 버전이면 빌드와 테스트만 합니다.
 4. 사용자 PC의 프로그램이 `releases/latest/download/latest.json`을 읽고 새 버전을 알립니다.
 
 리눅스에서 설치 파일을 직접 만들려면 다음 명령을 실행합니다.

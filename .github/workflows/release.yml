@@ -1,10 +1,11 @@
-# 태그(v0.2.0 등)를 올리면 Windows에서 빌드·테스트 → 설치 파일 생성 → GitHub 릴리스에 올림
+# main 에 Cargo.toml 버전을 올려 푸시하면 Windows에서 빌드·테스트 → 설치 파일 생성 → GitHub 릴리스(v버전)에 올림
+# 이미 같은 버전 릴리스가 있으면 빌드·테스트만 하고 릴리스는 건드리지 않음
 # 릴리스 파일: DAKSLE-PDF-Editor-Setup-<버전>.exe, pdf-editor.exe, latest.json (앱 자동 업데이트가 읽음)
 name: release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -23,8 +24,14 @@ jobs:
         id: ver
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") { throw "태그 $env:GITHUB_REF_NAME 와 Cargo.toml 버전 $v 가 다릅니다" }
           "version=$v" >> $env:GITHUB_OUTPUT
+          gh release view "v$v" --repo $env:GITHUB_REPOSITORY *> $null
+          $exists = if ($LASTEXITCODE -eq 0) { 'true' } else { 'false' }
+          "released=$exists" >> $env:GITHUB_OUTPUT
+          Write-Host "버전 $v, 릴리스 있음: $exists"
+          exit 0
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -53,18 +60,14 @@ jobs:
           [IO.File]::WriteAllText("target\latest.json", $json, [Text.UTF8Encoding]::new($false))
           Get-Content target\latest.json
 
-      - name: 릴리스에 올리기
-        if: github.ref_type == 'tag'
+      - name: 릴리스에 올리기 (새 버전일 때만, 태그 v버전 자동 생성)
+        if: steps.ver.outputs.released == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $v = "${{ steps.ver.outputs.version }}"
           $files = @("target\DAKSLE-PDF-Editor-Setup-$v.exe", "target\release\pdf-editor.exe", "target\latest.json")
-          gh release view $env:GITHUB_REF_NAME 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $env:GITHUB_REF_NAME --title "DAKSLE PDF 편집기 v$v" --notes-file release-notes.md
-          }
-          gh release upload $env:GITHUB_REF_NAME @files --clobber
+          gh release create "v$v" @files --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "DAKSLE PDF 편집기 v$v" --notes-file release-notes.md
 
       - uses: actions/upload-artifact@v4
         with:
