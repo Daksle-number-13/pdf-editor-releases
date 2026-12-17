@@ -66,6 +66,10 @@ struct EditState {
     focus_once: bool,
     /// 스캔(이미지) 글자 수정 설정 (OCR 투명 글자를 고칠 때)
     scan: Option<ScanEdit>,
+    /// 페이지 위에서 바로 입력 (회전 없는 가로 글자일 때)
+    inline: bool,
+    /// 바로 입력 중 원래 글자를 가릴 배경색
+    preview_bg: [f32; 3],
 }
 
 struct ScanEdit {
@@ -161,6 +165,7 @@ enum Action {
     Files(Vec<PathBuf>),
     CancelJob,
     Hint(String),
+    OcrAll,
     UpdateDialog,
     CheckUpdate,
     StartUpdate,
@@ -462,6 +467,9 @@ impl App {
                 }
             }
             Action::Save => {
+                if !self.commit_edit() {
+                    return;
+                }
                 if self.doc.is_some() {
                     match self.path.clone() {
                         Some(p) => {
@@ -647,18 +655,28 @@ impl App {
                 }
             }
             Action::SetTool(t) => {
+                if !self.commit_edit() {
+                    return;
+                }
                 self.tool = if self.tool == t { Tool::Select } else { t };
                 self.edit = None;
             }
             Action::StartEdit { page, span } => {
+                if !self.commit_edit() {
+                    return;
+                }
                 let s = self.spans_for(page).get(span).cloned();
                 if let Some(s) = s {
+                    let colors = self.sample_span_colors(page, &s);
+                    let preview_bg = colors.map(|c| c.0).unwrap_or([1.0; 3]);
+                    let rot = self.doc.as_ref().map(|d| d.page_rotation(page)).unwrap_or(0);
+                    let inline = rot == 0 && s.base[1].abs() < 1e-3 && s.base[2].abs() < 1e-3 && s.base[0] > 0.0 && s.base[3] > 0.0;
                     let mut size = s.size();
                     let mut color = s.color;
                     let mut scan = None;
                     if s.invisible() {
                         // 스캔 글자: 페이지 그림에서 배경색·글자색을 뽑고, 글자 폭에 맞는 크기를 추정
-                        let (bg, fg) = self.sample_span_colors(page, &s).unwrap_or(([1.0; 3], [0.0; 3]));
+                        let (bg, fg) = colors.unwrap_or(([1.0; 3], [0.0; 3]));
                         let face = self.scan_face_for(&s.text);
                         if let Some(f) = &face {
                             size = scan_size(&s, f);
@@ -681,10 +699,15 @@ impl App {
                         span: s,
                         focus_once: true,
                         scan,
+                        inline,
+                        preview_bg,
                     });
                 }
             }
             Action::StartAdd { page, x, y } => {
+                if !self.commit_edit() {
+                    return;
+                }
                 // 가장 가까운 기존 텍스트의 글꼴·크기·색을 따름
                 let near = self
                     .spans_for(page)
@@ -724,13 +747,22 @@ impl App {
                     span,
                     focus_once: true,
                     scan: None,
+                    inline: angle == 0.0,
+                    preview_bg: [1.0; 3],
                 });
             }
             Action::CancelEdit => self.edit = None,
-            Action::ApplyEdit => self.apply_edit(),
+            Action::ApplyEdit => {
+                self.commit_edit();
+            }
             Action::OcrDialog => {
                 if self.doc.is_some() {
                     self.dialog = Dialog::Ocr { scope: if self.selected.len() > 1 { OcrScope::Selected } else { OcrScope::All }, skip_text: true };
+                }
+            }
+            Action::OcrAll => {
+                if self.commit_edit() {
+                    self.start_ocr(ctx, OcrScope::All, true);
                 }
             }
             Action::RunOcr { scope, skip_text } => {
@@ -867,7 +899,9 @@ impl App {
         let spans = self.spans_for(page).clone();
         let e = self.edit.as_mut().unwrap();
         let text: String = e.text.replace('\n', " ");
-        e.plan = Some(if text.trim().is_empty() {
+        e.plan = Some(if text.trim().is_empty() && !e.is_new {
+            Ok(Planned { plan: Vec::new(), kind: PlanKind::Original, note: "글자를 지웠습니다".into(), substituted: String::new() })
+        } else if text.trim().is_empty() {
             Err(String::new())
         } else if let Some(sc) = e.scan.as_ref().filter(|s| s.visible) {
             match &sc.face {
@@ -893,6 +927,35 @@ impl App {
             textlayer::plan_font(&spans, &e.span, &text, &fonts, sub.as_ref()).map_err(|x| format!("{x:#}"))
         });
         e.plan_key = key;
+    }
+
+    /// 고치던 글자를 바로 반영 (바뀐 게 없으면 그냥 닫음). 반영하지 못하면 false (편집 상태 유지)
+    fn commit_edit(&mut self) -> bool {
+        let Some(e) = &self.edit else { return true };
+        let unchanged = !e.is_new && e.text == e.original && e.scan.is_none() && (e.size - e.span.size()).abs() < 0.01 && e.color == e.span.color;
+        let empty_new = e.is_new && e.text.trim().is_empty();
+        if unchanged || empty_new {
+            self.edit = None;
+            return true;
+        }
+        // 마지막 입력까지 글꼴 계획 반영
+        self.update_plan();
+        let Some(e) = &self.edit else { return true };
+        match &e.plan {
+            Some(Ok(_)) => {
+                self.apply_edit();
+                self.edit.is_none()
+            }
+            Some(Err(msg)) => {
+                let msg = if msg.is_empty() { "고칠 내용을 입력하세요".to_string() } else { msg.clone() };
+                self.info(NoticeKind::Error, format!("반영하지 못했습니다: {msg}"));
+                false
+            }
+            None => {
+                self.info(NoticeKind::Info, "글꼴 목록을 준비하는 중입니다. 잠시 후 다시 시도하세요.");
+                false
+            }
+        }
     }
 
     fn apply_edit(&mut self) {
@@ -1216,7 +1279,8 @@ impl eframe::App for App {
         if self.doc.is_some() {
             self.sidebar(root, &mut actions);
         }
-        if self.edit.is_some() {
+        // 텍스트 수정·추가 도구를 켜면 패널을 계속 보여 줌 (글자를 누를 때마다 화면 폭이 바뀌지 않도록)
+        if self.doc.is_some() && (self.edit.is_some() || self.tool != Tool::Select) {
             self.edit_panel(root, &mut actions);
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(self.p.bg)).show(root, |ui| {
@@ -1478,10 +1542,10 @@ impl App {
                     });
                     kit::separator_v(ui, &p);
                     if kit::button(ui, &p, BtnKind::Subtle, Some(icon::SCAN), "OCR", has && self.job.is_none())
-                        .on_hover_text("스캔 페이지 글자 인식 → 검색 가능한 투명 텍스트 추가 (PC 안에서만 처리)")
+                        .on_hover_text("전체 페이지 글자 인식 (이미 글자가 있는 페이지는 건너뜀, PC 안에서만 처리)")
                         .clicked()
                     {
-                        actions.push(Action::OcrDialog);
+                        actions.push(Action::OcrAll);
                     }
                     if kit::toggle_button(ui, &p, icon::LAYER, "OCR 레이어 보기", self.show_ocr).on_hover_text("보이지 않는 OCR 텍스트 위치를 표시").clicked() {
                         self.show_ocr = !self.show_ocr;
@@ -1843,6 +1907,8 @@ impl App {
             ui.painter().line_segment([pt, pt + vec2(0.0, e.size * self.zoom * PT_PX)], Stroke::new(2.0, p.focus));
         }
 
+        self.inline_editor(ui, page, r, actions);
+
         let hover = ui.input(|i| i.pointer.hover_pos()).filter(|hp| r.contains(*hp) && bg.hovered());
         let Some(hp) = hover else { return };
         let (u, v) = ((hp.x - r.left()) / r.width(), (hp.y - r.top()) / r.height());
@@ -1871,9 +1937,14 @@ impl App {
                     egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), Id::unique("span_tip"), egui::PopupAnchor::Position(hp + vec2(12.0, 20.0))).show(|ui| {
                         ui.label(egui::RichText::new(tip).font(theme::regular(T_CAPTION)));
                     });
-                    if bg.clicked() {
+                    let same = self.edit.as_ref().is_some_and(|e| {
+                        e.page == page && !e.is_new && e.span.source == s.source && e.span.ops.first().map(|o| o.index) == s.ops.first().map(|o| o.index)
+                    });
+                    if bg.clicked() && !same {
                         actions.push(Action::StartEdit { page, span: si });
                     }
+                } else if bg.clicked() && self.edit.is_some() {
+                    actions.push(Action::ApplyEdit);
                 } else if bg.clicked() && !spans.iter().any(|s| !s.text.trim().is_empty()) {
                     actions.push(Action::Hint("이 페이지에는 글자 정보가 없습니다(스캔·그림 페이지). 위쪽 OCR로 글자를 먼저 인식하면 고칠 수 있습니다.".into()));
                 }
@@ -1890,6 +1961,62 @@ impl App {
                     self.selected = [page].into();
                 }
             }
+        }
+    }
+
+    /// 페이지 위에서 바로 입력하는 편집 상자 (원래 글자를 가리고 그 자리에 미리보기)
+    fn inline_editor(&mut self, ui: &mut Ui, page: usize, r: Rect, actions: &mut Vec<Action>) {
+        let p = self.p;
+        let Some(doc) = &self.doc else { return };
+        let geom = doc.geom(page);
+        let Some(e) = self.edit.as_mut() else { return };
+        if e.page != page || !e.inline {
+            return;
+        }
+        let to_screen = |x: f32, y: f32| -> Pos2 {
+            let (u, v) = geom.pdf_to_view(x, y);
+            pos2(r.left() + u * r.width(), r.top() + v * r.height())
+        };
+        let px_per_pt = r.width() / (geom.bbox[2] - geom.bbox[0]).max(1.0);
+        let font_px = (e.size * px_per_pt).max(6.0);
+        let font = egui::FontId::proportional(font_px);
+        let color = Color32::from_rgb((e.color[0] * 255.0) as u8, (e.color[1] * 255.0) as u8, (e.color[2] * 255.0) as u8);
+        let (top_left, orig_w) = if e.is_new {
+            (to_screen(e.anchor.0, e.anchor.1), 0.0)
+        } else {
+            let q = e.span.cover_quad(0.0, 0.0);
+            let a = to_screen(q[3].0, q[3].1);
+            let b = to_screen(q[1].0, q[1].1);
+            (pos2(a.x.min(b.x), a.y.min(b.y)), (b.x - a.x).abs())
+        };
+        let lines = e.text.lines().count().max(1) as f32;
+        let text_w = e
+            .text
+            .lines()
+            .map(|l| ui.painter().layout_no_wrap(l.to_string(), font.clone(), color).size().x)
+            .fold(0.0f32, f32::max);
+        let w = orig_w.max(text_w + font_px).max(font_px * 4.0);
+        let h = font_px * 1.25 * lines;
+        let rect = Rect::from_min_size(top_left - vec2(1.0, font_px * 0.08), vec2(w + 2.0, h + font_px * 0.16));
+        // 원래 글자 가리기 + 테두리
+        let bg = Color32::from_rgb((e.preview_bg[0] * 255.0) as u8, (e.preview_bg[1] * 255.0) as u8, (e.preview_bg[2] * 255.0) as u8);
+        let cover = if e.is_new { rect } else { rect.union(Rect::from_min_size(top_left, vec2(orig_w, h))) };
+        ui.painter().rect_filled(cover.expand(1.0), CornerRadius::same(2), bg);
+        ui.painter().rect_stroke(cover.expand(2.0), CornerRadius::same(2), Stroke::new(1.5, p.focus), egui::StrokeKind::Outside);
+        let te = if e.is_new { egui::TextEdit::multiline(&mut e.text) } else { egui::TextEdit::singleline(&mut e.text) }
+            .font(font)
+            .text_color(color)
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO)
+            .desired_width(w)
+            .id(Id::unique(("inline_edit", page)));
+        let resp = ui.put(rect, te);
+        if e.focus_once {
+            resp.request_focus();
+            e.focus_once = false;
+        }
+        if !e.is_new && resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            actions.push(Action::ApplyEdit);
         }
     }
 
@@ -1940,7 +2067,21 @@ impl App {
             .frame(egui::Frame::new().fill(p.surface).inner_margin(24))
             .show(root, |ui| {
                 ui.painter().vline(ui.max_rect().left() - 24.5, ui.max_rect().y_range().expand(30.0), Stroke::new(1.0, p.border));
-                let Some(e) = self.edit.as_mut() else { return };
+                let tool = self.tool;
+                let Some(e) = self.edit.as_mut() else {
+                    let (title, lines): (&str, &[&str]) = if tool == Tool::AddText {
+                        ("텍스트 추가", &["글자를 넣을 자리를 클릭하고 바로 입력하세요.", "다른 곳을 클릭하면 바로 반영됩니다. 취소는 Esc."])
+                    } else {
+                        ("텍스트 수정", &["고칠 글자를 클릭하고 그 자리에서 바로 고치세요.", "Enter를 누르거나 다른 곳을 클릭하면 바로 반영됩니다. 취소는 Esc.", "스캔 PDF는 먼저 OCR을 누르세요."])
+                    };
+                    ui.label(egui::RichText::new(title).font(theme::semibold(theme::T_SUBTITLE)));
+                    ui.add_space(16.0);
+                    for l in lines {
+                        ui.add(egui::Label::new(egui::RichText::new(*l).color(p.muted)).wrap());
+                        ui.add_space(8.0);
+                    }
+                    return;
+                };
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(egui::RichText::new(if e.is_new { "텍스트 추가" } else { "텍스트 수정" }).font(theme::semibold(theme::T_SUBTITLE)));
                 ui.add_space(4.0);
@@ -2006,7 +2147,7 @@ impl App {
                 kit::caption(ui, &p, "내용");
                 let multiline = e.is_new;
                 let r = kit::text_input(ui, &p, &mut e.text, if e.is_new { "넣을 텍스트" } else { "" }, ui.available_width(), multiline);
-                if e.focus_once {
+                if e.focus_once && !e.inline {
                     r.request_focus();
                     e.focus_once = false;
                 }
@@ -2066,15 +2207,17 @@ impl App {
                     }
                 }
                 ui.add_space(24.0);
-                ui.horizontal(|ui| {
-                    let ok = matches!(e.plan, Some(Ok(_))) && (e.text != e.original || e.is_new || true);
-                    if kit::button(ui, &p, BtnKind::Primary, None, "적용", ok).on_hover_text("Enter").clicked() {
-                        actions.push(Action::ApplyEdit);
-                    }
-                    if kit::button(ui, &p, BtnKind::Subtle, None, "취소", true).on_hover_text("Esc").clicked() {
-                        actions.push(Action::CancelEdit);
-                    }
-                });
+                kit::notice(
+                    ui,
+                    &p,
+                    NoticeKind::Info,
+                    if e.is_new { "다른 곳을 클릭하면 바로 반영됩니다. 취소는 Esc." } else { "Enter를 누르거나 다른 곳을 클릭하면 바로 반영됩니다. 취소는 Esc." },
+                    false,
+                );
+                ui.add_space(8.0);
+                if kit::button(ui, &p, BtnKind::Subtle, None, "취소", true).on_hover_text("Esc").clicked() {
+                    actions.push(Action::CancelEdit);
+                }
                 if !e.is_new && e.scan.is_none() {
                     ui.add_space(16.0);
                     kit::caption(ui, &p, "원래 글자는 같은 폭만큼 비워 두고, 그 자리에 새 글자를 원래 기준선·회전·색으로 다시 씁니다.");
@@ -2511,6 +2654,9 @@ fn page_menu(ui: &mut Ui, p: &Palette, actions: &mut Vec<Action>) {
     }
     if menu_item(ui, p, "PDF 파일 삽입(병합)…", "", false) {
         push(Action::InsertPdf, &mut close);
+    }
+    if menu_item(ui, p, "OCR 범위 지정…", "", false) {
+        push(Action::OcrDialog, &mut close);
     }
     if menu_item(ui, p, "페이지 추출…", "", false) {
         push(Action::ExtractDialog, &mut close);
