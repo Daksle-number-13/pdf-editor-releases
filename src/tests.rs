@@ -85,7 +85,7 @@ fn helvetica_text_extract_and_edit_with_original_font() {
     let plan = plan_font(&spans, s, "Report 2026", &idx, None).unwrap();
     assert_eq!(plan.kind, PlanKind::Original);
     let mut pd2 = pd.clone();
-    apply_edits(&mut pd2, 0, vec![SpanEdit { span: s.clone(), size: s.size(), color: s.color, plan: plan.plan, fit_width: false }]).unwrap();
+    apply_edits(&mut pd2, 0, vec![SpanEdit { span: s.clone(), size: s.size(), color: s.color, plan: plan.plan, fit_width: false, cover: None, tr: None }]).unwrap();
     let pd2 = reload(&pd2);
     let after = extract_spans(&pd2, 0).unwrap();
     let texts: Vec<&str> = after.iter().map(|s| s.text.as_str()).filter(|t| !t.trim().is_empty()).collect();
@@ -127,7 +127,7 @@ fn korean_subset_font_edit_falls_back_to_same_system_font() {
     assert_eq!(p3.kind, PlanKind::Substitute);
 
     let mut pd2 = pd.clone();
-    apply_edits(&mut pd2, 0, vec![SpanEdit { span: s.clone(), size: s.size(), color: s.color, plan: p2.plan, fit_width: false }]).unwrap();
+    apply_edits(&mut pd2, 0, vec![SpanEdit { span: s.clone(), size: s.size(), color: s.color, plan: p2.plan, fit_width: false, cover: None, tr: None }]).unwrap();
     let pd2 = reload(&pd2);
     let after = extract_spans(&pd2, 0).unwrap();
     let new = after.iter().find(|x| !x.text.trim().is_empty()).unwrap();
@@ -160,7 +160,7 @@ fn ocr_layer_is_invisible_searchable_and_editable() {
     let index = FontIndex { faces: vec![face.clone()] };
     let plan = plan_font(&spans, s, "부적합 LOT2413", &index, Some(&face)).unwrap();
     let mut pd2 = pd.clone();
-    apply_edits(&mut pd2, 0, vec![SpanEdit { span: s.clone(),  size: s.size(), color: s.color, plan: plan.plan, fit_width: s.invisible() }]).unwrap();
+    apply_edits(&mut pd2, 0, vec![SpanEdit { span: s.clone(),  size: s.size(), color: s.color, plan: plan.plan, fit_width: s.invisible(), cover: None, tr: None }]).unwrap();
     let after = extract_spans(&reload(&pd2), 0).unwrap();
     let e = after.iter().find(|x| x.text.contains("LOT2413")).expect("수정된 OCR 텍스트");
     assert!(e.invisible());
@@ -237,7 +237,7 @@ fn external_pdfs() {
                 Err(e) => { println!("  -> 건너뜀: {e}"); continue; }
             };
             println!("  -> {:?}: {}", p.kind, p.note);
-            edits.push(SpanEdit { span: s.clone(), size: s.size(), color: s.color, plan: p.plan, fit_width: s.invisible() });
+            edits.push(SpanEdit { span: s.clone(), size: s.size(), color: s.color, plan: p.plan, fit_width: s.invisible(), cover: None, tr: None });
         }
         apply_edits(&mut pd2, 0, edits).unwrap();
         let out = format!("{}.edited.pdf", path);
@@ -282,4 +282,97 @@ fn dump_icon() {
     if let Ok(p) = std::env::var("PDFED_ICON") {
         std::fs::write(p, crate::ui_kit::icon_rgba(256)).unwrap();
     }
+}
+
+/// 스캔 글자(OCR 투명 텍스트) 수정: 원래 자리를 덮고 보이는 글자로 다시 씀
+#[test]
+fn scan_edit_covers_and_writes_visible_text() {
+    let Some(face) = test_face() else { return };
+    let mut pd = PdfDoc::new_blank();
+    let words = vec![OcrWord { text: "DHL".into(), origin: (100.0, 500.0), width: 24.0, height: 8.0, angle: 0.0 }];
+    add_ocr_layer(&mut pd, 0, &words, &face).unwrap();
+    let pd = reload(&pd);
+    let spans = extract_spans(&pd, 0).unwrap();
+    let s = spans.iter().find(|s| s.text == "DHL").unwrap();
+    let mut span = s.clone();
+    span.th = 1.0;
+    span.tc = 0.0;
+    span.tw = 0.0;
+    let mut pd2 = pd.clone();
+    let edit = SpanEdit { span, size: 9.0, color: [0.1, 0.1, 0.1], plan: single_font_plan(&face, "UPS"), fit_width: false, cover: Some([1.0, 1.0, 1.0]), tr: Some(0) };
+    apply_edits(&mut pd2, 0, vec![edit]).unwrap();
+    let pd2 = reload(&pd2);
+    let after = extract_spans(&pd2, 0).unwrap();
+    let n = after.iter().find(|x| x.text == "UPS").expect("새 글자");
+    assert_eq!(n.tr, 0, "보이는 글자");
+    assert!((n.size() - 9.0).abs() < 0.01);
+    assert!(!after.iter().any(|x| x.text.contains("DHL")), "이전 OCR 글자 제거");
+    let id = pd2.page_ids()[0];
+    let content = String::from_utf8_lossy(&pd2.doc.get_page_content(id)).to_string();
+    assert!(content.contains("\nf\n") || content.contains(" f\n"), "덮개 사각형: {content}");
+}
+
+/// 양식 개체(Form XObject) 안의 글자도 찾고 고칠 수 있음
+#[test]
+fn form_xobject_text_is_editable() {
+    use lopdf::{Dictionary, Object, Stream, dictionary};
+    let mut pd = PdfDoc::new_blank();
+    let font_id = pd.doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let form = Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 0.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => Object::Reference(font_id) } },
+        },
+        b"BT /F1 12 Tf 100 600 Td (ABCD) Tj ET".to_vec(),
+    );
+    let form_id = pd.doc.add_object(form);
+    let page_id = pd.page_ids()[0];
+    let mut xo = Dictionary::new();
+    xo.set("Fm1", Object::Reference(form_id));
+    let page = pd.doc.get_dictionary_mut(page_id).unwrap();
+    page.set("Resources", dictionary! { "XObject" => xo });
+    let c = pd.doc.add_object(Stream::new(Dictionary::new(), b"q /Fm1 Do Q".to_vec()));
+    pd.doc.get_dictionary_mut(page_id).unwrap().set("Contents", Object::Reference(c));
+    let pd = reload(&pd);
+
+    let spans = extract_spans(&pd, 0).unwrap();
+    let s = spans.iter().find(|s| s.text == "ABCD").expect("양식 개체 안 글자");
+    assert!(s.source.is_some());
+    assert!((s.base[4] - 150.0).abs() < 0.01, "Matrix 반영: {}", s.base[4]);
+    let index = FontIndex { faces: vec![] };
+    let plan = plan_font(&spans, s, "DCBA", &index, None).unwrap();
+    assert_eq!(plan.kind, PlanKind::Original, "{}", plan.note);
+    let mut pd2 = pd.clone();
+    apply_edits(&mut pd2, 0, vec![SpanEdit { span: s.clone(), size: s.size(), color: s.color, plan: plan.plan, fit_width: false, cover: None, tr: None }]).unwrap();
+    let after = extract_spans(&reload(&pd2), 0).unwrap();
+    assert!(after.iter().any(|x| x.text == "DCBA"), "{:?}", after.iter().map(|x| &x.text).collect::<Vec<_>>());
+    assert!(!after.iter().any(|x| x.text.contains("ABCD")), "원래 글자 지움");
+}
+
+/// PDFED_SCAN=in.pdf:out.png — 첫 페이지 지정 위치에 OCR 단어를 넣고 스캔 글자 수정 결과를 그림으로 저장 (수동 확인용)
+#[test]
+fn scan_edit_file() {
+    let Ok(spec) = std::env::var("PDFED_SCAN") else { return };
+    let Some(face) = test_face() else { return };
+    let (inp, out) = spec.split_once(':').unwrap();
+    let mut pd = PdfDoc::load(std::path::Path::new(inp)).unwrap();
+    let x: Vec<f32> = std::env::var("PDFED_SCAN_WORD").unwrap().split(',').map(|v| v.parse().unwrap()).collect();
+    let words = vec![OcrWord { text: "DHL".into(), origin: (x[0], x[1]), width: x[2], height: x[3], angle: 0.0 }];
+    add_ocr_layer(&mut pd, 0, &words, &face).unwrap();
+    let pd = reload(&pd);
+    pd.save(std::path::Path::new(&format!("{inp}.ocr.pdf"))).unwrap();
+    let spans = extract_spans(&pd, 0).unwrap();
+    let s = spans.iter().find(|s| s.text == "DHL").unwrap();
+    let mut span = s.clone();
+    span.th = 1.0;
+    let lib = FaceRef::from_file(std::path::Path::new("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"), 0).unwrap_or(face);
+    let mut pd2 = pd.clone();
+    let size: f32 = std::env::var("PDFED_SCAN_SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(8.0);
+    apply_edits(&mut pd2, 0, vec![SpanEdit { span, size, color: [0.1, 0.1, 0.1], plan: single_font_plan(&lib, "FedEx"), fit_width: false, cover: Some([1.0; 3]), tr: Some(0) }]).unwrap();
+    let bytes = pd2.to_bytes_clean().unwrap();
+    let pdf = hayro::hayro_syntax::Pdf::new(std::sync::Arc::new(bytes)).unwrap();
+    let pix = hayro::render(&pdf.pages()[0], &hayro::RenderCache::new(), &hayro::hayro_interpret::InterpreterSettings::default(), &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings { x_scale: 3.0, y_scale: 3.0, bg_color: hayro::vello_cpu::color::palette::css::WHITE });
+    std::fs::write(out, pix.into_png().unwrap()).unwrap();
 }

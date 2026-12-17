@@ -1,6 +1,6 @@
 [package]
 name = "pdf-editor"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "DAKSLE PDF 편집기 — 원본 글꼴을 따라가는 텍스트 수정, 오프라인 OCR"
 

@@ -64,6 +64,16 @@ struct EditState {
     plan_key: String,
     unify_doc: bool,
     focus_once: bool,
+    /// 스캔(이미지) 글자 수정 설정 (OCR 투명 글자를 고칠 때)
+    scan: Option<ScanEdit>,
+}
+
+struct ScanEdit {
+    /// 화면에 보이는 글자도 바꾸기 (원래 글자를 배경색으로 덮고 새 글자를 보이게 씀)
+    visible: bool,
+    /// 덮을 배경색 (페이지 그림에서 자동 추출)
+    bg: [f32; 3],
+    face: Option<FaceRef>,
 }
 
 enum Dialog {
@@ -150,6 +160,7 @@ enum Action {
     CloseDiscard,
     Files(Vec<PathBuf>),
     CancelJob,
+    Hint(String),
     UpdateDialog,
     CheckUpdate,
     StartUpdate,
@@ -408,6 +419,35 @@ impl App {
         }
     }
 
+    /// 스캔 글자에 쓸 기본 글꼴: 영문·숫자만이면 Arial 계열, 아니면 대체 글꼴
+    fn scan_face_for(&self, text: &str) -> Option<FaceRef> {
+        let fonts = self.fonts.as_ref()?;
+        if text.is_ascii() {
+            for name in ["ArialMT", "Arial", "Helvetica", "LiberationSans", "NimbusSans-Regular", "DejaVuSans"] {
+                if let Some(f) = fonts.find(name) {
+                    return Some(f.clone());
+                }
+            }
+        }
+        self.substitute_face()
+    }
+
+    /// 페이지 그림에서 글자 영역의 배경색·글자색 추출
+    fn sample_span_colors(&self, page: usize, s: &TextSpan) -> Option<([f32; 3], [f32; 3])> {
+        let doc = self.doc.as_ref()?;
+        let geom = doc.geom(page);
+        let (w, h) = self.page_sizes.get(page).copied()?;
+        let scale = (2400.0 / w.max(h).max(1.0)).clamp(0.5, 4.0);
+        let (iw, ih, rgba) = crate::render::render_rgba(self.bytes.clone(), page, scale)?;
+        let q = s.cover_quad(0.0, 0.0);
+        let pts: Vec<(f32, f32)> = q.iter().map(|&(x, y)| geom.pdf_to_view(x, y)).map(|(u, v)| (u * iw as f32, v * ih as f32)).collect();
+        let x0 = pts.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+        let x1 = pts.iter().map(|p| p.0).fold(f32::MIN, f32::max);
+        let y0 = pts.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        let y1 = pts.iter().map(|p| p.1).fold(f32::MIN, f32::max);
+        Some(sample_colors(&rgba, iw, ih, [x0, y0, x1, y1]))
+    }
+
     fn substitute_face(&self) -> Option<FaceRef> {
         self.substitute.clone().or_else(|| self.fonts.as_ref().and_then(|f| f.default_substitute().cloned()))
     }
@@ -613,7 +653,19 @@ impl App {
             Action::StartEdit { page, span } => {
                 let s = self.spans_for(page).get(span).cloned();
                 if let Some(s) = s {
-                    let size = s.size();
+                    let mut size = s.size();
+                    let mut color = s.color;
+                    let mut scan = None;
+                    if s.invisible() {
+                        // 스캔 글자: 페이지 그림에서 배경색·글자색을 뽑고, 글자 폭에 맞는 크기를 추정
+                        let (bg, fg) = self.sample_span_colors(page, &s).unwrap_or(([1.0; 3], [0.0; 3]));
+                        let face = self.scan_face_for(&s.text);
+                        if let Some(f) = &face {
+                            size = scan_size(&s, f);
+                        }
+                        color = fg;
+                        scan = Some(ScanEdit { visible: true, bg, face });
+                    }
                     self.edit = Some(EditState {
                         page,
                         anchor: (0.0, 0.0),
@@ -622,12 +674,13 @@ impl App {
                         text: s.text.clone(),
                         original: s.text.clone(),
                         size,
-                        color: s.color,
+                        color,
                         plan: None,
                         plan_key: String::new(),
                         unify_doc: false,
                         span: s,
                         focus_once: true,
+                        scan,
                     });
                 }
             }
@@ -646,7 +699,12 @@ impl App {
                 let angle = self.doc.as_ref().map(|d| d.page_rotation(page) as f32).unwrap_or(0.0);
                 let sub = self.substitute_face();
                 let span = match near {
-                    Some(n) => synthetic_span(&n.font_res, &n.font_name, &n.codes, n.color, n.size()),
+                    Some(n) => {
+                        let mut sp = synthetic_span(&n.font_res, &n.font_name, &n.codes, n.color, n.size());
+                        sp.source = n.source;
+                        sp.font_id = n.font_id;
+                        sp
+                    }
                     None => synthetic_span(b"", &sub.as_ref().map(|f| f.ps_name.clone()).unwrap_or_default(), &[], [0.0; 3], 11.0),
                 };
                 let size = span.tfs;
@@ -665,6 +723,7 @@ impl App {
                     unify_doc: false,
                     span,
                     focus_once: true,
+                    scan: None,
                 });
             }
             Action::CancelEdit => self.edit = None,
@@ -730,6 +789,7 @@ impl App {
                     j.cancel.store(true, Ordering::Relaxed);
                 }
             }
+            Action::Hint(msg) => self.info(NoticeKind::Info, msg),
             Action::UpdateDialog => {
                 self.dialog = Dialog::Update { source: self.settings.update_source.clone(), auto: self.settings.update_auto };
             }
@@ -798,7 +858,8 @@ impl App {
         let Some(fonts) = self.fonts.clone() else { return };
         let sub = self.substitute_face();
         let Some(e) = &self.edit else { return };
-        let key = format!("{}\u{1}{:?}", e.text, sub.as_ref().map(|f| &f.path));
+        let scan_key = e.scan.as_ref().map(|s| format!("{}{:?}", s.visible, s.face.as_ref().map(|f| (&f.path, f.index))));
+        let key = format!("{}\u{1}{:?}\u{1}{:?}", e.text, sub.as_ref().map(|f| &f.path), scan_key);
         if e.plan_key == key {
             return;
         }
@@ -808,6 +869,26 @@ impl App {
         let text: String = e.text.replace('\n', " ");
         e.plan = Some(if text.trim().is_empty() {
             Err(String::new())
+        } else if let Some(sc) = e.scan.as_ref().filter(|s| s.visible) {
+            match &sc.face {
+                None => Err("글꼴을 골라 주세요".into()),
+                Some(face) => match crate::font::FontSource::load(face) {
+                    Err(x) => Err(format!("{x:#}")),
+                    Ok(src) => {
+                        let miss: String = src.missing_chars(&text).into_iter().collect();
+                        if miss.is_empty() {
+                            Ok(Planned {
+                                plan: textlayer::single_font_plan(face, &text),
+                                kind: PlanKind::Scan,
+                                note: format!("원래 글자 자리를 배경색으로 덮고 {}(으)로 씁니다", face.display),
+                                substituted: String::new(),
+                            })
+                        } else {
+                            Err(format!("{}에 없는 글자: {}", face.display, textlayer::show_chars(&miss)))
+                        }
+                    }
+                },
+            }
         } else {
             textlayer::plan_font(&spans, &e.span, &text, &fonts, sub.as_ref()).map_err(|x| format!("{x:#}"))
         });
@@ -831,6 +912,7 @@ impl App {
             span.tfs = e.size;
         }
         let fit = span.invisible();
+        let scan_visible = e.scan.as_ref().filter(|s| s.visible).map(|s| s.bg);
         let mut edits = Vec::new();
         if e.is_new && e.text.contains('\n') {
             // 여러 줄: 줄마다 같은 글꼴 규칙으로 1.2배 줄 간격
@@ -847,10 +929,19 @@ impl App {
                 let d = e.size * 1.2 * k as f32;
                 sp.base[4] += s * d;
                 sp.base[5] -= c * d;
-                edits.push(SpanEdit { span: sp, size: e.size, color: e.color, plan: pl.plan, fit_width: false });
+                edits.push(SpanEdit { span: sp, size: e.size, color: e.color, plan: pl.plan, fit_width: false, cover: None, tr: None });
             }
         } else {
-            edits.push(SpanEdit { span, size: e.size, color: e.color, plan: planned.plan.clone(), fit_width: fit });
+            match scan_visible {
+                Some(bg) => {
+                    // 보이는 글자로: 장평·자간은 기본값, 원래 자리는 배경색으로 덮음
+                    span.th = 1.0;
+                    span.tc = 0.0;
+                    span.tw = 0.0;
+                    edits.push(SpanEdit { span, size: e.size, color: e.color, plan: planned.plan.clone(), fit_width: false, cover: Some(bg), tr: Some(0) });
+                }
+                None => edits.push(SpanEdit { span, size: e.size, color: e.color, plan: planned.plan.clone(), fit_width: fit, cover: None, tr: None }),
+            }
         }
         let r = self.doc.as_mut().map(|d| textlayer::apply_edits(d, e.page, edits));
         match r {
@@ -863,6 +954,7 @@ impl App {
                     PlanKind::Original => "원본 글꼴 유지",
                     PlanKind::SameSystemFont => "PC의 같은 글꼴 사용",
                     PlanKind::Substitute => "일부 대체 글꼴 사용",
+                    PlanKind::Scan => "스캔 글자 교체",
                 };
                 let _ = kind_text;
                 self.info(NoticeKind::Success, format!("{} 완료 — {}", if e.is_new { "텍스트 추가" } else { "텍스트 수정" }, planned.note));
@@ -1782,6 +1874,8 @@ impl App {
                     if bg.clicked() {
                         actions.push(Action::StartEdit { page, span: si });
                     }
+                } else if bg.clicked() && !spans.iter().any(|s| !s.text.trim().is_empty()) {
+                    actions.push(Action::Hint("이 페이지에는 글자 정보가 없습니다(스캔·그림 페이지). 위쪽 OCR로 글자를 먼저 인식하면 고칠 수 있습니다.".into()));
                 }
             }
             Tool::AddText => {
@@ -1847,6 +1941,7 @@ impl App {
             .show(root, |ui| {
                 ui.painter().vline(ui.max_rect().left() - 24.5, ui.max_rect().y_range().expand(30.0), Stroke::new(1.0, p.border));
                 let Some(e) = self.edit.as_mut() else { return };
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(egui::RichText::new(if e.is_new { "텍스트 추가" } else { "텍스트 수정" }).font(theme::semibold(theme::T_SUBTITLE)));
                 ui.add_space(4.0);
                 kit::caption(ui, &p, &format!("{}페이지", e.page + 1));
@@ -1856,11 +1951,19 @@ impl App {
                 kit::caption(ui, &p, if e.is_new { "따라갈 글꼴 (가장 가까운 글자)" } else { "원본 서식" });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                    ui.label(egui::RichText::new(if e.span.font_name.is_empty() { "-" } else { &e.span.font_name }).font(theme::semibold(T_BODY)));
+                    let name = if e.scan.is_some() {
+                        "스캔 이미지 글자 (OCR 인식)"
+                    } else if e.span.font_name.is_empty() {
+                        "-"
+                    } else {
+                        &e.span.font_name
+                    };
+                    ui.label(egui::RichText::new(name).font(theme::semibold(T_BODY)));
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                    if e.span.font_embedded {
+                    if e.scan.is_some() {
+                    } else if e.span.font_embedded {
                         kit::tag(ui, &p, TagKind::Neutral, if e.span.font_subset { "PDF 내장 · 서브셋" } else { "PDF 내장" });
                     } else if !e.span.font_name.is_empty() && !e.is_new {
                         kit::tag(ui, &p, TagKind::Neutral, "PDF 미내장");
@@ -1870,6 +1973,35 @@ impl App {
                     }
                 });
                 ui.add_space(16.0);
+                if let Some(sc) = e.scan.as_mut() {
+                    kit::notice(ui, &p, NoticeKind::Info, "스캔 이미지의 글자입니다. 원래 글자 자리를 배경색으로 덮고, 새 글자를 화면에 보이게 씁니다. 검색·복사도 새 글자로 됩니다.", false);
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut sc.visible, "화면에 보이는 글자도 바꾸기");
+                    if !sc.visible {
+                        kit::caption(ui, &p, "끄면 검색용 투명 글자만 바뀌고 화면은 그대로입니다.");
+                    }
+                    if sc.visible {
+                        ui.add_space(8.0);
+                        kit::caption(ui, &p, "글꼴");
+                        let label = sc.face.as_ref().map(|f| f.display.clone()).unwrap_or("-".into());
+                        egui::ComboBox::from_id_salt("scan_font").width(ui.available_width() - 8.0).selected_text(label).height(320.0).show_ui(ui, |ui| {
+                            for f in subs.iter().filter(|f| !f.display.is_empty()) {
+                                if ui.selectable_label(sc.face.as_ref() == Some(f), &f.display).clicked() {
+                                    sc.face = Some(f.clone());
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            kit::caption(ui, &p, "덮을 배경색");
+                            let r = ui.color_edit_button_rgb(&mut sc.bg);
+                            ui.painter().rect_stroke(r.rect, CornerRadius::same(2), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                            let [r_, g_, b_] = sc.bg.map(|v| (v * 255.0).round() as u8);
+                            kit::caption(ui, &p, &format!("#{r_:02X}{g_:02X}{b_:02X} (자동 추출)"));
+                        });
+                    }
+                    ui.add_space(16.0);
+                }
 
                 kit::caption(ui, &p, "내용");
                 let multiline = e.is_new;
@@ -1909,6 +2041,7 @@ impl App {
                             PlanKind::Original => (TagKind::Success, "원본 글꼴 그대로"),
                             PlanKind::SameSystemFont => (TagKind::Success, "PC의 같은 글꼴"),
                             PlanKind::Substitute => (TagKind::Progress, "일부 대체 글꼴"),
+                            PlanKind::Scan => (TagKind::Success, "스캔 글자 교체"),
                         };
                         kit::tag(ui, &p, k, t);
                         ui.add_space(4.0);
@@ -1942,10 +2075,11 @@ impl App {
                         actions.push(Action::CancelEdit);
                     }
                 });
-                if !e.is_new {
+                if !e.is_new && e.scan.is_none() {
                     ui.add_space(16.0);
                     kit::caption(ui, &p, "원래 글자는 같은 폭만큼 비워 두고, 그 자리에 새 글자를 원래 기준선·회전·색으로 다시 씁니다.");
                 }
+                });
             });
         if let Some(f) = new_sub {
             self.substitute = Some(f);
@@ -2411,6 +2545,8 @@ fn synthetic_span(font_res: &[u8], font_name: &str, codes: &[(Vec<u8>, String)],
         advance: 0.0,
         color,
         codes: codes.to_vec(),
+        source: None,
+        font_id: None,
     }
 }
 
@@ -2483,4 +2619,72 @@ fn upd_status(ui: &mut Ui, p: &Palette, v: &UpdView, actions: &mut Vec<Action>) 
         ui.add_space(8.0);
         kit::notice(ui, p, NoticeKind::Error, e, false);
     }
+}
+
+/// 스캔 글자 크기 추정: 고른 글꼴로 원래 단어 폭과 같아지는 크기 (글자 높이 기준 추정치의 0.6~1.4배로 제한)
+fn scan_size(s: &TextSpan, face: &FaceRef) -> f32 {
+    let by_height = (s.size() / 1.15 * 1.25).max(1.0);
+    let Ok(src) = crate::font::FontSource::load(face) else { return by_height };
+    let w1 = src.text_width(s.text.trim(), 1.0);
+    let width_pt = s.advance * s.base[0].hypot(s.base[1]);
+    if w1 <= 1e-3 || width_pt <= 1e-3 {
+        return by_height;
+    }
+    let size = (width_pt / w1).clamp(by_height * 0.6, by_height * 1.4);
+    (size * 2.0).round() / 2.0
+}
+
+/// 사각형(px) 둘레에서 배경색(중앙값), 안쪽에서 배경과 가장 다른 픽셀들의 평균으로 글자색 추출
+fn sample_colors(rgba: &[u8], w: u32, h: u32, r: [f32; 4]) -> ([f32; 3], [f32; 3]) {
+    let (w, h) = (w as i64, h as i64);
+    let px = |x: i64, y: i64| -> Option<[f32; 3]> {
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return None;
+        }
+        let i = ((y * w + x) * 4) as usize;
+        rgba.get(i..i + 3).map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0])
+    };
+    let (x0, y0, x1, y1) = (r[0].floor() as i64 - 2, r[1].floor() as i64 - 2, r[2].ceil() as i64 + 2, r[3].ceil() as i64 + 2);
+    let mut ring = Vec::new();
+    for x in x0..=x1 {
+        for y in [y0, y0 + 1, y1 - 1, y1] {
+            ring.extend(px(x, y));
+        }
+    }
+    for y in y0..=y1 {
+        for x in [x0, x0 + 1, x1 - 1, x1] {
+            ring.extend(px(x, y));
+        }
+    }
+    let median = |v: &mut Vec<f32>| -> f32 {
+        if v.is_empty() {
+            return 1.0;
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let bg = [0, 1, 2].map(|k| median(&mut ring.iter().map(|c| c[k]).collect()));
+    let mut inner: Vec<([f32; 3], f32)> = Vec::new();
+    for y in (y0 + 2).max(0)..(y1 - 1).min(h) {
+        for x in (x0 + 2).max(0)..(x1 - 1).min(w) {
+            if let Some(c) = px(x, y) {
+                let d = (c[0] - bg[0]).abs() + (c[1] - bg[1]).abs() + (c[2] - bg[2]).abs();
+                inner.push((c, d));
+            }
+        }
+    }
+    inner.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let take = (inner.len() / 20).max(1).min(inner.len());
+    let fg = if take == 0 || inner[0].1 < 0.15 {
+        [0.0; 3]
+    } else {
+        let mut acc = [0.0f32; 3];
+        for (c, _) in &inner[..take] {
+            for k in 0..3 {
+                acc[k] += c[k];
+            }
+        }
+        acc.map(|v| v / take as f32)
+    };
+    (bg, fg)
 }

@@ -266,6 +266,17 @@ impl FontSource {
         self.face().glyph_index(c).is_some()
     }
 
+    /// 글자 폭 합계(pt): 글꼴 크기 size 기준
+    pub fn text_width(&self, text: &str, size: f32) -> f32 {
+        let face = self.face();
+        let units: f32 = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .map(|c| face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).unwrap_or(0) as f32)
+            .sum();
+        units / self.upem * size
+    }
+
     /// 글꼴에 없는 글자 목록
     pub fn missing_chars(&self, text: &str) -> Vec<char> {
         let face = self.face();

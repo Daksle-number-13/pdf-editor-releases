@@ -12,6 +12,7 @@ use anyhow::{Result, anyhow, bail};
 use lopdf::content::{Content, Operation};
 use lopdf::Encoding;
 use lopdf::{Document, Object, ObjectId, StringFormat};
+use std::rc::Rc;
 use std::collections::HashMap;
 
 use crate::core::PdfDoc;
@@ -68,6 +69,10 @@ pub struct TextSpan {
     pub color: [f32; 3],
     /// (코드 바이트, 유니코드) — 원본 글꼴 재사용 판단용
     pub codes: Vec<(Vec<u8>, String)>,
+    /// 글자가 들어 있는 양식 개체(Form XObject). None 이면 페이지 콘텐츠
+    pub source: Option<ObjectId>,
+    /// 글꼴 객체 번호 (같은 글꼴 판단, 양식 개체 글꼴을 페이지에서 다시 쓸 때)
+    pub font_id: Option<ObjectId>,
 }
 
 impl TextSpan {
@@ -102,6 +107,23 @@ impl TextSpan {
     }
     fn end_point(&self) -> (f32, f32) {
         apply(&self.base, self.advance, 0.0)
+    }
+    /// 같은 글꼴인지 (같은 글꼴 객체, 또는 같은 콘텐츠 안의 같은 이름)
+    pub fn same_font(&self, other: &TextSpan) -> bool {
+        match (self.font_id, other.font_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.source == other.source && self.font_res == other.font_res,
+        }
+    }
+    /// 글자 영역을 좌우 pad_x, 위아래 pad_y(pt)만큼 넓힌 사각형 꼭짓점 (스캔 글자 덮기용)
+    pub fn cover_quad(&self, pad_x: f32, pad_y: f32) -> [(f32, f32); 4] {
+        let vscale = self.base[2].hypot(self.base[3]).max(1e-6);
+        let hscale = self.base[0].hypot(self.base[1]).max(1e-6);
+        let (py, px) = (pad_y / vscale, pad_x / hscale);
+        let y0 = self.ts - 0.22 * self.tfs - py;
+        let y1 = self.ts + 0.88 * self.tfs + py;
+        let a = self.advance.max(self.tfs * 0.3) + px;
+        [apply(&self.base, -px, y0), apply(&self.base, a, y0), apply(&self.base, a, y1), apply(&self.base, -px, y1)]
     }
 }
 
@@ -273,20 +295,56 @@ fn page_content(doc: &Document, page_id: ObjectId) -> Result<Vec<Operation>> {
     Ok(doc.get_and_decode_page_content(page_id).map_err(|e| anyhow!("콘텐츠 해석 실패: {e}"))?.operations)
 }
 
+type Fonts<'a> = HashMap<Vec<u8>, Rc<(FontMetrics<'a>, Option<ObjectId>)>>;
+
+fn deref<'a>(doc: &'a Document, o: &'a Object) -> Option<&'a Object> {
+    match o {
+        Object::Reference(r) => doc.get_object(*r).ok(),
+        o => Some(o),
+    }
+}
+
+/// 자원 사전의 글꼴을 부모 범위 글꼴 위에 덧붙임
+fn scope_fonts<'a>(doc: &'a Document, res: Option<&'a lopdf::Dictionary>, parent: &Fonts<'a>) -> Fonts<'a> {
+    let mut m = parent.clone();
+    if let Some(fd) = res.and_then(|r| r.get(b"Font").ok()).and_then(|o| deref(doc, o)).and_then(|o| o.as_dict().ok()) {
+        for (name, v) in fd.iter() {
+            let id = if let Object::Reference(r) = v { Some(*r) } else { None };
+            if let Some(d) = deref(doc, v).and_then(|o| o.as_dict().ok()) {
+                m.insert(name.clone(), Rc::new((load_metrics(doc, d), id)));
+            }
+        }
+    }
+    m
+}
+
 /// 페이지의 텍스트 묶음 추출 (같은 줄·같은 서식의 연속 글자는 하나로 합침)
+/// 양식 개체(Form XObject) 안의 글자도 포함
 pub fn extract_spans(pd: &PdfDoc, page_idx: usize) -> Result<Vec<TextSpan>> {
     let doc = &pd.doc;
     let page_id = *pd.page_ids().get(page_idx).ok_or_else(|| anyhow!("페이지 번호 오류"))?;
     let ops = page_content(doc, page_id)?;
-    let fonts = doc.get_page_fonts(page_id).unwrap_or_default();
-    let mut metrics: HashMap<Vec<u8>, FontMetrics> = HashMap::new();
-    for (name, dict) in &fonts {
-        metrics.insert(name.clone(), load_metrics(doc, dict));
-    }
-
+    let res = doc.get_dictionary(page_id)?.get(b"Resources").ok().and_then(|o| deref(doc, o)).and_then(|o| o.as_dict().ok());
+    let fonts = scope_fonts(doc, res, &HashMap::new());
     let mut raw: Vec<TextSpan> = Vec::new();
+    let mut visiting = Vec::new();
+    interpret(doc, &ops, GState::default(), res, &fonts, None, &mut visiting, &mut raw);
+    Ok(merge_spans(raw))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interpret<'a>(
+    doc: &'a Document,
+    ops: &[Operation],
+    start: GState,
+    res: Option<&'a lopdf::Dictionary>,
+    metrics: &Fonts<'a>,
+    source: Option<ObjectId>,
+    visiting: &mut Vec<ObjectId>,
+    raw: &mut Vec<TextSpan>,
+) {
     let mut stack: Vec<GState> = Vec::new();
-    let mut gs = GState::default();
+    let mut gs = start.clone();
     let mut tm = IDENT;
     let mut tlm = IDENT;
     let n = |o: &Object| num(doc, o).unwrap_or(0.0);
@@ -295,7 +353,45 @@ pub fn extract_spans(pd: &PdfDoc, page_idx: usize) -> Result<Vec<TextSpan>> {
         let a = &op.operands;
         match op.operator.as_str() {
             "q" => stack.push(gs.clone()),
-            "Q" => gs = stack.pop().unwrap_or_default(),
+            "Q" => gs = stack.pop().unwrap_or_else(|| start.clone()),
+            "Do" if !a.is_empty() && visiting.len() < 8 => {
+                let Some(name) = a[0].as_name().ok() else { continue };
+                let Some(Object::Reference(id)) = res
+                    .and_then(|r| r.get(b"XObject").ok())
+                    .and_then(|o| deref(doc, o))
+                    .and_then(|o| o.as_dict().ok())
+                    .and_then(|d| d.get(name).ok())
+                else {
+                    continue;
+                };
+                let id = *id;
+                if visiting.contains(&id) {
+                    continue;
+                }
+                let Ok(Object::Stream(st)) = doc.get_object(id) else { continue };
+                if st.dict.get(b"Subtype").and_then(|o| o.as_name()).ok() != Some(b"Form".as_slice()) {
+                    continue;
+                }
+                let Ok(content) = st.get_plain_content() else { continue };
+                let Ok(fops) = lopdf::content::Content::decode(&content) else { continue };
+                let matrix = st
+                    .dict
+                    .get(b"Matrix")
+                    .ok()
+                    .and_then(|o| deref(doc, o))
+                    .and_then(|o| o.as_array().ok())
+                    .filter(|a| a.len() == 6)
+                    .map(|a| [n(&a[0]), n(&a[1]), n(&a[2]), n(&a[3]), n(&a[4]), n(&a[5])])
+                    .unwrap_or(IDENT);
+                let own_res = st.dict.get(b"Resources").ok().and_then(|o| deref(doc, o)).and_then(|o| o.as_dict().ok());
+                let fres = own_res.or(res);
+                let fmetrics = scope_fonts(doc, own_res, metrics);
+                let mut fgs = gs.clone();
+                fgs.ctm = mul(&matrix, &gs.ctm);
+                visiting.push(id);
+                interpret(doc, &fops.operations, fgs, fres, &fmetrics, Some(id), visiting, raw);
+                visiting.pop();
+            }
             "cm" if a.len() == 6 => {
                 let m = [n(&a[0]), n(&a[1]), n(&a[2]), n(&a[3]), n(&a[4]), n(&a[5])];
                 gs.ctm = mul(&m, &gs.ctm);
@@ -349,7 +445,8 @@ pub fn extract_spans(pd: &PdfDoc, page_idx: usize) -> Result<Vec<TextSpan>> {
                     tlm = mul(&[1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl], &tlm);
                     tm = tlm;
                 }
-                let Some(fm) = metrics.get(&gs.font) else { continue };
+                let Some(fm_rc) = metrics.get(&gs.font) else { continue };
+                let (fm, font_id) = (&fm_rc.0, fm_rc.1);
                 let items: Vec<&Object> = match op.operator.as_str() {
                     "TJ" => a.first().and_then(|o| o.as_array().ok()).map(|v| v.iter().collect()).unwrap_or_default(),
                     _ => a.last().into_iter().collect(),
@@ -400,19 +497,21 @@ pub fn extract_spans(pd: &PdfDoc, page_idx: usize) -> Result<Vec<TextSpan>> {
                     advance: adv,
                     color: gs.color,
                     codes,
+                    source,
+                    font_id,
                 });
             }
             _ => {}
         }
     }
-    Ok(merge_spans(raw))
 }
 
 fn merge_spans(raw: Vec<TextSpan>) -> Vec<TextSpan> {
     let mut out: Vec<TextSpan> = Vec::new();
     for s in raw {
         if let Some(last) = out.last_mut() {
-            let same_fmt = last.font_res == s.font_res
+            let same_fmt = last.source == s.source
+                && last.font_res == s.font_res
                 && (last.tfs - s.tfs).abs() < 0.01
                 && last.tr == s.tr
                 && last.color == s.color
@@ -456,6 +555,8 @@ pub enum PlanKind {
     SameSystemFont,
     /// 일부 또는 전체 글자를 대체 글꼴로
     Substitute,
+    /// 스캔(이미지) 글자: 원래 자리를 덮고 고른 글꼴로 보이게 씀
+    Scan,
 }
 
 #[derive(Clone, Debug)]
@@ -498,9 +599,13 @@ pub struct Planned {
 }
 
 /// 해당 글꼴로 이 페이지에서 이미 쓰인 글자 → 코드 (원본 글꼴에 글리프가 확실히 있는 글자)
-fn known_codes(spans: &[TextSpan], font_res: &[u8]) -> HashMap<char, Vec<u8>> {
+fn known_codes(spans: &[TextSpan], span: &TextSpan) -> HashMap<char, Vec<u8>> {
     let mut m = HashMap::new();
-    for s in spans.iter().filter(|s| s.font_res == font_res) {
+    // 양식 개체 안의 직접 정의 글꼴(객체 번호 없음)은 페이지에서 다시 쓸 수 없음
+    if span.source.is_some() && span.font_id.is_none() {
+        return m;
+    }
+    for s in spans.iter().filter(|s| s.same_font(span)) {
         for (code, u) in &s.codes {
             let mut it = u.chars();
             if let (Some(c), None) = (it.next(), it.next())
@@ -526,7 +631,7 @@ pub fn show_chars(chars: &str) -> String {
 
 /// 글꼴 결정: 원본 글꼴 → PC의 같은 글꼴 → 대체 글꼴 (글자 단위로 나눠 적용)
 pub fn plan_font(page_spans: &[TextSpan], span: &TextSpan, new_text: &str, index: &FontIndex, substitute: Option<&FaceRef>) -> Result<Planned> {
-    let known = known_codes(page_spans, &span.font_res);
+    let known = known_codes(page_spans, span);
     let text: String = new_text.chars().filter(|c| !c.is_control()).collect();
     if text.chars().all(|c| c == ' ' || known.contains_key(&c)) {
         return Ok(Planned {
@@ -603,6 +708,10 @@ pub struct SpanEdit {
     pub plan: FontPlan,
     /// 원래 글자 폭에 맞춰 장평(Tz) 조정 (모든 글자가 임베딩 글꼴일 때만 적용)
     pub fit_width: bool,
+    /// 스캔(이미지) 글자 수정: 원래 글자 영역을 이 색으로 덮음
+    pub cover: Option<[f32; 3]>,
+    /// 렌더링 모드 바꾸기 (스캔 글자 수정 시 0 = 보이는 글자)
+    pub tr: Option<i64>,
 }
 
 fn blank_ops(op: &ShowOp) -> Vec<Operation> {
@@ -642,11 +751,35 @@ pub fn apply_edits(pd: &mut PdfDoc, page_idx: usize, edits: Vec<SpanEdit>) -> Re
     let ops = page_content(&pd.doc, page_id)?;
 
     // 1) 원본 글자 지우기 (전진 폭은 유지해 뒤 글자 위치 보존)
+    //    페이지 콘텐츠와 양식 개체(Form XObject) 각각에서
     let mut replace: HashMap<usize, &ShowOp> = HashMap::new();
+    let mut form_replace: HashMap<ObjectId, HashMap<usize, &ShowOp>> = HashMap::new();
     for e in &edits {
         for op in &e.span.ops {
-            replace.insert(op.index, op);
+            match e.span.source {
+                None => {
+                    replace.insert(op.index, op);
+                }
+                Some(fid) => {
+                    form_replace.entry(fid).or_default().insert(op.index, op);
+                }
+            }
         }
+    }
+    for (fid, rep) in &form_replace {
+        let st = pd.doc.get_object(*fid).and_then(|o| o.as_stream()).map_err(|e| anyhow!("양식 개체를 찾을 수 없습니다: {e}"))?;
+        let content = st.get_plain_content().map_err(|e| anyhow!("양식 개체 해석 실패: {e}"))?;
+        let fops = Content::decode(&content).map_err(|e| anyhow!("양식 개체 해석 실패: {e}"))?.operations;
+        let mut fout = Vec::with_capacity(fops.len());
+        for (i, op) in fops.into_iter().enumerate() {
+            match rep.get(&i) {
+                Some(show) => fout.extend(blank_ops(show)),
+                None => fout.push(op),
+            }
+        }
+        let bytes = Content { operations: fout }.encode().map_err(|e| anyhow!("콘텐츠 인코딩 실패: {e}"))?;
+        let st = pd.doc.get_object_mut(*fid).and_then(|o| o.as_stream_mut()).map_err(|e| anyhow!("{e}"))?;
+        st.set_plain_content(bytes);
     }
     let mut out: Vec<Operation> = vec![Operation::new("q", vec![])];
     for (i, op) in ops.into_iter().enumerate() {
@@ -680,7 +813,35 @@ pub fn apply_edits(pd: &mut PdfDoc, page_idx: usize, edits: Vec<SpanEdit>) -> Re
         fonts.set(name.as_bytes(), Object::Reference(inst.id));
         instances.push((face.clone(), name, inst));
     }
+    // 양식 개체 안 원본 글꼴을 페이지에서 다시 쓰기 위해 등록
+    let mut form_font_names: HashMap<ObjectId, Vec<u8>> = HashMap::new();
+    for e in &edits {
+        if e.span.source.is_some()
+            && let Some(fid) = e.span.font_id
+            && e.plan.iter().any(|r| matches!(r.font, RunFont::Original(_)))
+        {
+            let name = format!("FOr{}_{}", fid.0, fid.1).into_bytes();
+            fonts.set(name.clone(), Object::Reference(fid));
+            form_font_names.insert(fid, name);
+        }
+    }
     res.set("Font", fonts);
+
+    // 2.5) 스캔 글자 덮기 (배경색 사각형)
+    for e in &edits {
+        let Some([r, g, b]) = e.cover else { continue };
+        // OCR 상자 오차 대비: 좌우는 글자 크기의 12% + 0.8pt, 위아래 0.6pt 더 덮음
+        let q = e.span.cover_quad(0.8 + 0.12 * e.span.size().min(60.0) / 1.15, 0.6);
+        out.push(Operation::new("q", vec![]));
+        out.push(Operation::new("rg", vec![real(r), real(g), real(b)]));
+        out.push(Operation::new("m", vec![real(q[0].0), real(q[0].1)]));
+        for p in &q[1..] {
+            out.push(Operation::new("l", vec![real(p.0), real(p.1)]));
+        }
+        out.push(Operation::new("h", vec![]));
+        out.push(Operation::new("f", vec![]));
+        out.push(Operation::new("Q", vec![]));
+    }
 
     // 3) 새 글자 쓰기 (원래 기준선·회전·색·렌더링 모드 유지)
     for e in &edits {
@@ -706,7 +867,7 @@ pub fn apply_edits(pd: &mut PdfDoc, page_idx: usize, edits: Vec<SpanEdit>) -> Re
         out.push(Operation::new("rg", vec![real(r), real(g), real(b)]));
         out.push(Operation::new("RG", vec![real(r), real(g), real(b)]));
         out.push(Operation::new("BT", vec![]));
-        out.push(Operation::new("Tr", vec![Object::Integer(s.tr)]));
+        out.push(Operation::new("Tr", vec![Object::Integer(e.tr.unwrap_or(s.tr))]));
         out.push(Operation::new("Tz", vec![real(th * 100.0)]));
         out.push(Operation::new("Tc", vec![real(if fit { 0.0 } else { s.tc })]));
         out.push(Operation::new("Tw", vec![real(if fit { 0.0 } else { s.tw })]));
@@ -736,7 +897,11 @@ pub fn apply_edits(pd: &mut PdfDoc, page_idx: usize, edits: Vec<SpanEdit>) -> Re
                     if !buf.is_empty() {
                         items.push(hex(&buf));
                     }
-                    (s.font_res.clone(), items)
+                    let name = match (s.source, s.font_id) {
+                        (Some(_), Some(fid)) => form_font_names.get(&fid).cloned().unwrap_or_else(|| s.font_res.clone()),
+                        _ => s.font_res.clone(),
+                    };
+                    (name, items)
                 }
                 RunFont::Embed(face) => {
                     let (_, name, inst) = instances.iter().find(|(f, _, _)| f == face).expect("준비된 글꼴");
@@ -776,7 +941,7 @@ pub fn replace_all_fonts(pd: &mut PdfDoc, face: &FaceRef, mut progress: impl FnM
                 skipped += 1;
                 continue;
             }
-            edits.push(SpanEdit { plan: single_font_plan(face, &s.text), size: s.size(), color: s.color, fit_width: true, span: s });
+            edits.push(SpanEdit { plan: single_font_plan(face, &s.text), size: s.size(), color: s.color, fit_width: true, cover: None, tr: None, span: s });
         }
         done += edits.len();
         apply_edits(pd, p, edits)?;
