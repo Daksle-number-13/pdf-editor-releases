@@ -1,0 +1,75 @@
+# 태그(v0.2.0 등)를 올리면 Windows에서 빌드·테스트 → 설치 파일 생성 → GitHub 릴리스에 올림
+# 릴리스 파일: DAKSLE-PDF-Editor-Setup-<버전>.exe, pdf-editor.exe, latest.json (앱 자동 업데이트가 읽음)
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 버전 확인 (태그 = Cargo.toml)
+        id: ver
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$v") { throw "태그 $env:GITHUB_REF_NAME 와 Cargo.toml 버전 $v 가 다릅니다" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: 테스트
+        run: cargo test --release
+
+      - name: 빌드
+        run: cargo build --release
+
+      - name: 설치 파일 만들기 (NSIS)
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            $nsis = "${env:ProgramFiles(x86)}\NSIS"
+            if (-not (Test-Path "$nsis\makensis.exe")) { choco install nsis -y --no-progress }
+            $env:PATH = "$nsis;$env:PATH"
+          }
+          makensis /INPUTCHARSET UTF8 "/DVERSION=${{ steps.ver.outputs.version }}" "/DEXEPATH=..\target\release\pdf-editor.exe" installer\setup.nsi
+
+      - name: latest.json 만들기
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $setup = "DAKSLE-PDF-Editor-Setup-$v.exe"
+          $hash = (Get-FileHash "target\$setup" -Algorithm SHA256).Hash.ToLower()
+          $notes = if (Test-Path release-notes.md) { (Get-Content release-notes.md -Raw -Encoding UTF8).Trim() } else { "" }
+          $json = [ordered]@{ version = $v; url = $setup; sha256 = $hash; notes = $notes } | ConvertTo-Json
+          [IO.File]::WriteAllText("target\latest.json", $json, [Text.UTF8Encoding]::new($false))
+          Get-Content target\latest.json
+
+      - name: 릴리스에 올리기
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $files = @("target\DAKSLE-PDF-Editor-Setup-$v.exe", "target\release\pdf-editor.exe", "target\latest.json")
+          gh release view $env:GITHUB_REF_NAME 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:GITHUB_REF_NAME --title "DAKSLE PDF 편집기 v$v" --notes-file release-notes.md
+          }
+          gh release upload $env:GITHUB_REF_NAME @files --clobber
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pdf-editor-${{ steps.ver.outputs.version }}
+          path: |
+            target/DAKSLE-PDF-Editor-Setup-*.exe
+            target/release/pdf-editor.exe
+            target/latest.json

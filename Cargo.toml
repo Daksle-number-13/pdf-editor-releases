@@ -1,0 +1,31 @@
+[package]
+name = "pdf-editor"
+version = "0.2.0"
+edition = "2024"
+description = "DAKSLE PDF 편집기 — 원본 글꼴을 따라가는 텍스트 수정, 오프라인 OCR"
+
+[dependencies]
+anyhow = "1.0.105"
+eframe = "0.38"
+encoding_rs = "0.8.44"
+hayro = "0.10"
+lopdf = "0.48"
+memmap2 = "0.9.12"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", default-features = false }
+subsetter = "0.2.6"
+ttf-parser = "0.25"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = ["Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Globalization", "Foundation", "Foundation_Collections"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_System_Registry"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
